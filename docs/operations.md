@@ -28,7 +28,17 @@ The route is request-time dynamic and sends `cache-control: no-store`.
 
 ### `POST /api/action`
 
-Runs one control action. `normal`, `chaos`, `teardown`, and `reset` return the updated `FleetSnapshot`; `preflight` and `verify_cleanup` return safety-check report objects.
+Runs one control action. `normal`, `chaos`, `teardown`, and `reset` return the updated `FleetSnapshot` plus a top-level `controlResult`; `preflight` and `verify_cleanup` return safety-check report objects.
+
+`controlResult` is the machine-readable control-plane outcome:
+
+- `outcome`: `accepted`, `refused`, or `acknowledged`.
+- `code`: stable machine-readable reason, such as `kill_switch_tripped`, `teardown_active`, or `chaos_requires_mock_provider`.
+- `message`: human-readable explanation matching the operational event.
+- `terminal`: for refusals, `true` means the caller must not automatically retry the unchanged action in the current control state.
+- `jobIds`: admitted or reused job ids for accepted submission actions.
+
+Limani is not inside the model inference loop. This structure gives an agent or automation caller a terminal denial it can act on, but per-turn repeated-argument hashing and inference-loop circuit breaking remain responsibilities of the agent runtime that calls this API.
 
 ```bash
 curl -X POST http://localhost:3000/api/action \
@@ -53,7 +63,7 @@ Unknown actions return HTTP 400. Non-JSON mutation attempts return HTTP 415, cro
 
 ## Real boat adapter boundary
 
-A real REST adapter is implemented in `lib/fleet/boat-provider.ts`. It uses explicit credential injection, boat idempotency keys for sandbox creation, bounded logical create retry, create and stop calls, typed HTTP error metadata, a concrete `status()` helper, and a fail-closed `listSandboxes()` parsing helper. New sandboxes default to boat `noEnv: true` so account secrets are not injected unless the operator explicitly changes adapter configuration.
+A real REST adapter is implemented in `lib/fleet/boat-provider.ts`. It uses explicit credential injection, boat idempotency keys for sandbox creation, bounded logical retry only for explicitly retryable pre-allocation rejections, create and stop calls, typed HTTP error metadata, a concrete `status()` helper, and a fail-closed `listSandboxes()` parsing helper. New sandboxes default to boat `noEnv: true` so account secrets are not injected unless the operator explicitly changes adapter configuration.
 
 Limani polls provider status for real machines in starting or stopping states, retries failed stop operations with `force` only after boat reports that stop operation failed, labels allocations with an explicit unique run id, and implements read-only preflight plus cleanup-verification actions. Continuous run-label inventory reconciliation discovers unknown nonterminal sandboxes and requests stop.
 
@@ -87,6 +97,8 @@ Persisted state includes:
 - in-flight create records with idempotency keys.
 
 A create is recorded before the provider request is invoked. If the process exits while that request is in flight, restart recovery does not retry it blindly. The job is conservatively marked `failed`, admissions remain frozen through recovery teardown, and the unknown create outcome stays visible. Limani then uses run-labeled provider inventory plus boat `limani.job-id` and `limani.sequence` labels to identify the allocation, place it in the visible machine ledger, and request stop.
+
+The same potentially-committed classification applies while the process remains alive. Timeouts, network failures, malformed success responses, provider `5xx` responses, and boat `idempotency_in_progress` conflicts are treated as unknown create outcomes rather than ordinary retryable failures. Limani stops admission for that job, preserves the idempotency-keyed outcome as a capacity reservation, expedites inventory reconciliation, and does not fire another create. Explicit provider rejections such as validation `4xx` responses remain dead-lettered without exactly-once ambiguity. An operator reset clears the local reservation after review; run-label inventory reconciliation remains active as the containment backstop.
 
 Recovery is intentionally conservative. It does not resume creating demand after a restart. Operator review and reset are required before normal admissions continue.
 

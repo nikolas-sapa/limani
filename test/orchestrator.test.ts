@@ -109,8 +109,11 @@ test("chaos simulation is refused for non-mock providers", () => {
 
   const provider = new BoatLikeProvider();
   const fleet = new FleetOrchestrator(provider);
-  fleet.submitChaosLoop();
+  const result = fleet.submitChaosLoop();
 
+  assert.equal(result.outcome, "refused");
+  assert.equal(result.code, "chaos_requires_mock_provider");
+  assert.equal(result.terminal, true);
   assert.equal(provider.createCalls, 0);
   assert.equal(fleet.snapshot().jobs.length, 0);
   assert.ok(fleet.snapshot().events.some((event) => event.type === "demo.chaos_refused"));
@@ -123,7 +126,7 @@ class ControlledBoatProvider implements SandboxProvider {
   stopCalls: string[] = [];
   states = new Map<string, string>();
   createHook: ((request: CreateMachineRequest) => Promise<{ externalId: string }>) | undefined;
-  inventory: { id: string; state: string }[] = [];
+  inventory: { id: string; state: string; labels?: Record<string, string> }[] = [];
 
   async create(request: CreateMachineRequest): Promise<{ externalId: string }> {
     this.createRequests.push(request);
@@ -142,7 +145,7 @@ class ControlledBoatProvider implements SandboxProvider {
     return { state: this.states.get(externalId) ?? "provisioning" };
   }
 
-  async listRunSandboxes(): Promise<{ id: string; state: string }[]> {
+  async listRunSandboxes(): Promise<{ id: string; state: string; labels?: Record<string, string> }[]> {
     return this.inventory;
   }
 }
@@ -286,6 +289,66 @@ test("permanent real-provider create failures dead-letter instead of retrying fo
   assert.equal(provider.createRequests.length, 1);
   assert.equal(fleet.snapshot().jobs[0]?.blockedMachines, 1);
   assert.ok(fleet.snapshot().events.some((event) => event.type === "machine.create_deadletter"));
+});
+
+test("control actions return structured terminal refusals", () => {
+  const fleet = createFastFleet();
+  fleet.teardown();
+
+  const result = fleet.submitNormalFleet();
+
+  assert.equal(result.outcome, "refused");
+  assert.equal(result.code, "teardown_active");
+  assert.equal(result.terminal, true);
+  assert.equal(result.jobIds.length, 0);
+});
+
+test("uncertain real-provider create failure is not blindly retried", async (t) => {
+  const provider = new ControlledBoatProvider();
+  provider.createHook = () => Promise.reject(new Error("request timed out without a response"));
+  const fleet = new FleetOrchestrator(provider);
+  t.after(() => fleet.stop());
+  fleet.start();
+  fleet.submitJob(smokeJob("uncertain-create-outcome"));
+
+  await waitFor(() => fleet.snapshot().jobs[0]?.status === "failed", "uncertain create outcome did not fail closed");
+  await delay(700);
+
+  const snapshot = fleet.snapshot();
+  assert.equal(provider.createRequests.length, 1);
+  assert.equal(snapshot.recovery.unknownCreateOutcomes, 1);
+  assert.equal(snapshot.jobs[0]?.blockedMachines, 0);
+  assert.ok(snapshot.events.some((event) => event.type === "machine.create_outcome_unknown"));
+
+  fleet.reset();
+  assert.equal(fleet.snapshot().recovery.unknownCreateOutcomes, 0);
+});
+
+test("live unknown create outcome is contained when inventory identifies the allocation", async (t) => {
+  const provider = new ControlledBoatProvider();
+  provider.createHook = (request) => {
+    provider.inventory = [{
+      id: "bx_timeout_commit",
+      state: "ready",
+      labels: {
+        "limani.job-id": request.jobId,
+        "limani.sequence": String(request.sequence),
+      },
+    }];
+    return Promise.reject(new Error("request timed out without a response"));
+  };
+  const fleet = new FleetOrchestrator(provider);
+  t.after(() => fleet.stop());
+  fleet.start();
+  fleet.submitJob(smokeJob("live-unknown-inventory"));
+
+  await waitFor(() => provider.stopCalls.includes("bx_timeout_commit"), "uncertain allocation was not contained");
+
+  const snapshot = fleet.snapshot();
+  assert.equal(provider.createRequests.length, 1);
+  assert.equal(snapshot.recovery.unknownCreateOutcomes, 0);
+  assert.ok(snapshot.events.some((event) => event.type === "machine.create_outcome_unknown"));
+  assert.ok(snapshot.events.some((event) => event.type === "machine.recovery_outcome_identified"));
 });
 
 test("real-provider policy refuses invalid ttl before allocation", async (t) => {

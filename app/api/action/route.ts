@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 
 import { runReadOnlyPreflight, verifyRunCleanup } from "@/lib/fleet/boat-safety";
 import { fleetRunId, getFleet } from "@/lib/fleet/server";
+import type { FleetControlResult } from "@/lib/fleet/types";
 
 type Action = "normal" | "chaos" | "reset" | "teardown" | "preflight" | "verify_cleanup";
 
@@ -53,13 +54,14 @@ export async function POST(request: Request) {
 
   try {
     const fleet = getFleet();
-    if (action === "normal") fleet.submitNormalFleet();
-    else if (action === "chaos") fleet.submitChaosLoop();
-    else if (action === "teardown") fleet.teardown();
-    else if (action === "reset") fleet.reset();
+    let controlResult: FleetControlResult | undefined;
+    if (action === "normal") controlResult = fleet.submitNormalFleet();
+    else if (action === "chaos") controlResult = fleet.submitChaosLoop();
+    else if (action === "teardown") controlResult = fleet.teardown();
+    else if (action === "reset") controlResult = fleet.reset();
     else if (action === "preflight") return Response.json(await runReadOnlyPreflight(fleet.providerForSafetyChecks(), fleetRunId()), { headers: noStoreHeaders });
     else return Response.json(await verifyRunCleanup(fleet.providerForSafetyChecks(), fleetRunId()), { headers: noStoreHeaders });
-    return Response.json(fleet.snapshot(), { headers: noStoreHeaders });
+    return Response.json({ ...fleet.snapshot(), controlResult }, { headers: noStoreHeaders });
   } catch {
     return jsonError("fleet_unavailable", 503);
   }

@@ -1,4 +1,4 @@
-import type { CreateMachineRequest, FleetConfig, FleetEvent, FleetSnapshot, Job, Machine, SandboxProvider } from "./types";
+import type { CreateMachineRequest, FleetConfig, FleetControlResult, FleetEvent, FleetSnapshot, Job, Machine, SandboxProvider } from "./types";
 import type { FleetPersistedState, FleetPersistenceAdapter, InFlightCreateRecord } from "./persistence";
 
 const TICK_SECONDS = 0.2;
@@ -49,6 +49,25 @@ function permanentCreateError(error: unknown) {
   if (status === 429) return code === "trial_compute_limit_reached" || code === "member_limit_reached" || code === "limit_reached";
   if (status === 409 && code === "idempotency_in_progress") return false;
   return status >= 400 && status < 500;
+}
+
+function uncertainCreateOutcome(error: unknown) {
+  const status = errorStatus(error);
+  if (status === undefined) return true;
+  if (status === 409 && errorCode(error) === "idempotency_in_progress") return true;
+  return status < 400 || status >= 500;
+}
+
+function controlAccepted(code: string, message: string, jobIds: string[]): FleetControlResult {
+  return { outcome: "accepted", code, message, terminal: false, jobIds };
+}
+
+function controlRefused(code: string, message: string): FleetControlResult {
+  return { outcome: "refused", code, message, terminal: true, jobIds: [] };
+}
+
+function controlAcknowledged(code: string, message: string): FleetControlResult {
+  return { outcome: "acknowledged", code, message, terminal: false, jobIds: [] };
 }
 
 export class FleetOrchestrator {
@@ -211,8 +230,9 @@ export class FleetOrchestrator {
     this.timer = null;
   }
 
-  reset() {
+  reset(): FleetControlResult {
     this.generation += 1;
+    const unknownOutcomeReservations = this.unknownCreateOutcomes.size;
     let providerCleanupRequired = false;
     for (const machine of this.machines.values()) {
       if (machine.status === "stopped" || machine.status === "failed") continue;
@@ -237,6 +257,7 @@ export class FleetOrchestrator {
     this.retryNotBefore.clear();
     this.createAttempts.clear();
     this.statusPolls.clear();
+    this.unknownCreateOutcomes.clear();
     this.killTripped = false;
     this.killReason = null;
     this.killTrippedAt = null;
@@ -249,21 +270,27 @@ export class FleetOrchestrator {
     this.ttlCompletionsTotal = 0;
     this.resetCleanupActive = providerCleanupRequired;
     this.teardownActive = false;
+    const baseMessage = providerCleanupRequired
+      ? "Fleet ledger reset. Stopping machines remain visible until provider terminal state is confirmed."
+      : "Fleet state reset. Audit ledger started.";
+    const message = unknownOutcomeReservations > 0
+      ? `${baseMessage} ${unknownOutcomeReservations} unresolved create outcome reservation(s) cleared by operator reset; provider inventory reconciliation remains authoritative.`
+      : baseMessage;
     this.emit(
       providerCleanupRequired ? "warn" : "info",
       providerCleanupRequired ? "fleet.reset_cleanup" : "fleet.reset",
-      providerCleanupRequired
-        ? "Fleet ledger reset. Stopping machines remain visible until provider terminal state is confirmed."
-        : "Fleet state reset. Audit ledger started.",
+      message,
     );
     this.persistState(true);
+    return controlAcknowledged(providerCleanupRequired ? "reset_cleanup_started" : "reset", message);
   }
 
-  teardown() {
+  teardown(): FleetControlResult {
     if (this.teardownActive) {
-      this.emit("info", "fleet.teardown_already_active", "Teardown is already active; existing stop operations remain visible.");
+      const message = "Teardown is already active; existing stop operations remain visible.";
+      this.emit("info", "fleet.teardown_already_active", message);
       this.persistState(true);
-      return;
+      return controlAcknowledged("teardown_already_active", message);
     }
     this.teardownActive = true;
     let stops = 0;
@@ -282,18 +309,22 @@ export class FleetOrchestrator {
         job.updatedAt = Date.now();
       }
     }
-    this.emit("critical", "fleet.teardown", `Explicit teardown started: ${stops} machines stopping, all further admissions refused until reset.`);
+    const message = `Explicit teardown started: ${stops} machines stopping, all further admissions refused until reset.`;
+    this.emit("critical", "fleet.teardown", message);
     this.persistState(true);
+    return controlAcknowledged("teardown_started", message);
   }
 
-  submitNormalFleet() {
+  submitNormalFleet(): FleetControlResult {
     if (this.teardownActive) {
-      this.emit("warn", "demo.normal_refused", "Normal fleet submission refused: explicit teardown is active until reset.");
-      return;
+      const message = "Normal fleet submission refused: explicit teardown is active until reset.";
+      this.emit("warn", "demo.normal_refused", message);
+      return controlRefused("teardown_active", message);
     }
     if (this.killTripped) {
-      this.emit("warn", "demo.normal_refused", "Normal fleet submission refused: kill switch is tripped and all admissions are frozen until reset.");
-      return;
+      const message = "Normal fleet submission refused: kill switch is tripped and all admissions are frozen until reset.";
+      this.emit("warn", "demo.normal_refused", message);
+      return controlRefused("kill_switch_tripped", message);
     }
     const specs = this.provider.kind === "boat"
       ? [{ name: "boat smoke", count: 1, ttlSeconds: 120 }]
@@ -303,8 +334,9 @@ export class FleetOrchestrator {
           { name: "agent eval", count: 1, ttlSeconds: 14 },
           { name: "browser test", count: 2, ttlSeconds: 14 },
         ];
+    const submittedJobs: Job[] = [];
     for (const spec of specs) {
-      this.submitJob({
+      submittedJobs.push(this.submitJob({
         key: this.provider.kind === "boat" ? "normal-boat-smoke" : `normal-${spec.name.replaceAll(" ", "-")}-${Date.now()}`,
         userId: "demo-builder",
         kind: "normal",
@@ -313,26 +345,32 @@ export class FleetOrchestrator {
         costBudget: 0.25,
         ttlSeconds: spec.ttlSeconds,
         note: this.provider.kind === "boat" ? `${spec.name} workload, real adapter local smoke path` : `${spec.name} workload`,
-      });
+      }));
     }
-    this.emit("info", "demo.normal", this.provider.kind === "boat" ? "Real-provider smoke job submitted: one small worker, five minute TTL, hard trial caps." : "Normal fleet submitted: bounded jobs, explicit TTLs, per-job budgets.");
+    const message = this.provider.kind === "boat" ? "Real-provider smoke job submitted: one small worker, five minute TTL, hard trial caps." : "Normal fleet submitted: bounded jobs, explicit TTLs, per-job budgets.";
+    this.emit("info", "demo.normal", message);
+    return controlAccepted(this.provider.kind === "boat" ? "boat_smoke_submitted" : "normal_fleet_submitted", message, submittedJobs.map((job) => job.id));
   }
 
-  submitChaosLoop() {
+  submitChaosLoop(): FleetControlResult {
     if (this.teardownActive) {
-      this.emit("warn", "demo.chaos_refused", "Broken CI loop simulation refused: explicit teardown is active until reset.");
-      return;
+      const message = "Broken CI loop simulation refused: explicit teardown is active until reset.";
+      this.emit("warn", "demo.chaos_refused", message);
+      return controlRefused("teardown_active", message);
     }
     if (this.killTripped) {
-      this.emit("warn", "demo.chaos_refused", "Broken CI loop simulation refused: kill switch is already tripped and all admissions are frozen until reset.");
-      return;
+      const message = "Broken CI loop simulation refused: kill switch is already tripped and all admissions are frozen until reset.";
+      this.emit("warn", "demo.chaos_refused", message);
+      return controlRefused("kill_switch_tripped", message);
     }
     if (this.provider.kind !== "mock") {
-      this.emit("critical", "demo.chaos_refused", "Broken CI loop simulation refused: chaos mode is pinned to the mock provider and never runs against real infrastructure.");
-      return;
+      const message = "Broken CI loop simulation refused: chaos mode is pinned to the mock provider and never runs against real infrastructure.";
+      this.emit("critical", "demo.chaos_refused", message);
+      return controlRefused("chaos_requires_mock_provider", message);
     }
+    const submittedJobs: Job[] = [];
     for (let index = 0; index < 24; index += 1) {
-      this.submitJob({
+      submittedJobs.push(this.submitJob({
         key: `rogue-ci-loop-${index}-${Date.now()}`,
         userId: "broken-ci",
         kind: "chaos",
@@ -341,9 +379,11 @@ export class FleetOrchestrator {
         costBudget: 999,
         ttlSeconds: 900,
         note: "simulated broken retry loop",
-      });
+      }));
     }
-    this.emit("critical", "demo.chaos", "Broken CI loop simulation requested 96 machines in one burst.");
+    const message = "Broken CI loop simulation requested 96 machines in one burst.";
+    this.emit("critical", "demo.chaos", message);
+    return controlAccepted("chaos_loop_submitted", message, submittedJobs.map((job) => job.id));
   }
 
   submitJob(input: {
@@ -645,6 +685,26 @@ export class FleetOrchestrator {
     }
   }
 
+  private markCreateOutcomeUnknown(job: Job, attemptKey: string, message: string) {
+    const record = this.inFlightCreates.get(attemptKey);
+    if (record) {
+      this.inFlightCreates.delete(attemptKey);
+      this.unknownCreateOutcomes.set(attemptKey, record);
+    }
+
+    const additionalBlocked = Math.max(0, job.requestedMachines - job.launchedMachines - job.blockedMachines - 1);
+    if (additionalBlocked > 0) {
+      job.blockedMachines += additionalBlocked;
+      this.blockedBeforeAdmissionTotal += additionalBlocked;
+    }
+    if (job.status !== "killed" && job.status !== "blocked") job.status = "failed";
+    job.updatedAt = Date.now();
+    this.createAttempts.delete(attemptKey);
+    this.retryNotBefore.delete(job.id);
+    this.inventoryPollAt = 0;
+    this.emit("critical", "machine.create_outcome_unknown", `${job.key}: provider create outcome is uncertain (${message}). Treating the attempt as potentially committed; admission for this job is stopped and inventory reconciliation is expedited.`);
+  }
+
   private async createMachine(job: Job) {
     const generation = this.generation;
     const sequence = job.launchedMachines + 1;
@@ -681,13 +741,14 @@ export class FleetOrchestrator {
       }
     }
 
-    this.inFlightCreates.set(attemptKey, {
+    const inFlightCreate: InFlightCreateRecord = {
       attemptKey,
       jobId: job.id,
       sequence,
       idempotencyKey: request.idempotencyKey,
       startedAt: Date.now(),
-    });
+    };
+    this.inFlightCreates.set(attemptKey, inFlightCreate);
     this.persistenceDirty = true;
     this.persistState(true);
 
@@ -703,7 +764,9 @@ export class FleetOrchestrator {
           }
           return;
         }
-        if (job.status === "killed" || job.status === "blocked") {
+        if (uncertainCreateOutcome(error)) {
+          this.markCreateOutcomeUnknown(job, attemptKey, message);
+        } else if (job.status === "killed" || job.status === "blocked") {
           job.blockedMachines += 1;
           job.updatedAt = Date.now();
           this.blockedBeforeAdmissionTotal += 1;
@@ -904,7 +967,8 @@ export class FleetOrchestrator {
   }
 
   private pendingCreateCount() {
-    return [...this.pendingCreates.values()].reduce((sum, count) => sum + count, 0);
+    const pending = [...this.pendingCreates.values()].reduce((sum, count) => sum + count, 0);
+    return Math.max(pending, this.inFlightCreates.size) + this.unknownCreateOutcomes.size;
   }
 
   private pendingForJob(jobId: string) {

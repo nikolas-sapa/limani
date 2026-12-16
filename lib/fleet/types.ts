@@ -47,6 +47,14 @@ export interface FleetEvent {
   message: string;
 }
 
+export interface FleetControlResult {
+  outcome: "accepted" | "refused" | "acknowledged";
+  code: string;
+  message: string;
+  terminal: boolean;
+  jobIds: string[];
+}
+
 export interface CreateMachineRequest {
   jobId: string;
   userId: string;

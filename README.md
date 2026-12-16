@@ -93,6 +93,7 @@ A narrated walkthrough is in [docs/demo-script.md](docs/demo-script.md).
 | --- | --- |
 | Mock fleet simulation | Implemented and tested; safe for scale and chaos rehearsal. |
 | Admission queue | Implemented with process-local ceiling, per-job caps, rolling create budget, and per-tick admission limits. |
+| Structured control results | Implemented for mutation actions; refusals include machine-readable terminal outcome metadata in `controlResult`. |
 | TTL lifecycle | Implemented and covered by orchestration tests. |
 | Runaway containment | Implemented; abnormal chaos create-request velocity trips a fleet-wide kill switch. |
 | Audit-style event log | Implemented with critical operational events; resettable and unattributed, not tamper-evident. |
@@ -208,6 +209,7 @@ Cost accrual uses hard-coded demonstration inputs: `small` at $0.018/hour and `d
 - Scale and chaos evidence remains mock-only.
 - Real-provider recovery is same-host single-process recovery, not distributed coordination.
 - Boat create retries use stable provider idempotency keys, but Limani does not claim end-to-end exactly-once infrastructure.
+- Limani does not run inside an LLM tool-calling loop. `controlResult` gives callers structured terminal outcomes, but repeated-argument inference circuit breaking remains an agent-runtime responsibility.
 - `GET /api/state` is unauthenticated and can expose demo machine IDs, job keys, and event metadata.
 - Mutation actions accept one local operator token. There is no multi-user authentication or tenant isolation.
 - Cost and loss-avoidance values in the scale demo are modeled simulation values, not measured boat costs.
